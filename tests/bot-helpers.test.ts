@@ -6,6 +6,7 @@ import {
   escapeHtml,
   formatDuration,
   formatSignalMessage,
+  formatWatchlistMessage,
   summarize1hRange,
 } from '../src/telegram/bot.ts';
 import type { Candle } from '../src/types.ts';
@@ -146,5 +147,10 @@ describe('buildChartLinks & formatSignalMessage', () => {
 
   test('escapeHtml escapes <, >, and & safely for Telegram HTML', () => {
     expect(escapeHtml('a <= b & c > d')).toBe('a &lt;= b &amp; c &gt; d');
+  });
+
+  test('formatWatchlistMessage displays dynamic minVolumeUsd threshold', () => {
+    const msg = formatWatchlistMessage([], [], 50_000_000);
+    expect(msg).toContain('24h Vol &gt; $50.00M');
   });
 });

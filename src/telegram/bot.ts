@@ -21,7 +21,7 @@ export interface TelegramBotDeps {
 export const ADMIN_BOT_COMMANDS = [
   { command: 'start', description: 'Show bot overview & commands' },
   { command: 'status', description: 'Show scanner, stream & risk settings' },
-  { command: 'watchlist', description: 'Show Top Gainers & Losers (> $5M vol)' },
+  { command: 'watchlist', description: 'Show Top Gainers & Losers watchlist' },
   { command: 'scan', description: 'Run immediate 15m screener scan' },
   { command: 'balance', description: 'Show Binance Futures Demo USDT balance' },
   { command: 'positions', description: 'Show open demo positions & Close buttons' },
@@ -34,6 +34,8 @@ export const ADMIN_BOT_COMMANDS = [
   { command: 'setmaxpos', description: 'Set max open positions (1 - 20)' },
   { command: 'setdailyloss', description: 'Set daily max loss % (0.5 - 20)' },
   { command: 'setbe', description: 'Set break-even R trigger (0 = off, 0.5 - 5)' },
+  { command: 'setadx', description: 'Set min ADX filter (0 = off, 10 - 50)' },
+  { command: 'setminvol', description: 'Set min 24h volume in USD (min 1000000)' },
   { command: 'preset', description: 'Apply preset (growth10x | conservative)' },
   { command: 'help', description: 'Show command reference' },
 ] as const;
@@ -119,8 +121,14 @@ export function formatClosedTradeMessage(summary: ClosedTradeSummary): string {
   ].join('\n');
 }
 
-export function formatWatchlistMessage(gainers: WatchlistItem[], losers: WatchlistItem[]): string {
-  const lines: string[] = ['📊 <b>Futures Screener Watchlist (24h Vol &gt; $5M)</b>\n'];
+export function formatWatchlistMessage(
+  gainers: WatchlistItem[],
+  losers: WatchlistItem[],
+  minVolumeUsd = 5_000_000,
+): string {
+  const lines: string[] = [
+    `📊 <b>Futures Screener Watchlist (24h Vol &gt; ${formatUsd(minVolumeUsd)})</b>\n`,
+  ];
 
   lines.push('🟢 <b>TOP GAINERS (LONG)</b>');
   if (gainers.length === 0) {
@@ -289,12 +297,13 @@ export function createTelegramBot(deps: TelegramBotDeps) {
   }
 
   bot.command(['start', 'help'], async (ctx) => {
+    const s = deps.db.getSettings();
     await ctx.reply(
       [
         `🤖 <b>Evo Trading Screener Bot (${exchangeLabel})</b>`,
         '',
         '<b>Screening &amp; Signals:</b>',
-        '/watchlist — Top Gainers &amp; Losers (24h Vol &gt; $5M)',
+        `/watchlist — Top Gainers &amp; Losers (24h Vol &gt; ${formatUsd(s.minVolumeUsd)})`,
         '/scan — Run immediate 15m momentum scan',
         '',
         `<b>${modeLabel} Account:</b>`,
@@ -312,6 +321,8 @@ export function createTelegramBot(deps: TelegramBotDeps) {
         '/setmaxpos &lt;n&gt; — Max open positions (1 - 20)',
         '/setdailyloss &lt;pct&gt; — Daily max loss % (0.5 - 20)',
         '/setbe &lt;r&gt; — Break-even SL trigger in R (0 = off)',
+        '/setadx &lt;n&gt; — Min ADX filter (0 = off, 10 - 50)',
+        '/setminvol &lt;usd&gt; — Min 24h volume in USD (min 1000000)',
         '/preset &lt;growth10x|conservative&gt; — Apply full strategy preset',
       ].join('\n'),
       { parse_mode: 'HTML' },
@@ -339,7 +350,7 @@ export function createTelegramBot(deps: TelegramBotDeps) {
         `Partial TP: <b>${s.partialTpAtR > 0 ? `${s.partialTpPct}% @ +${s.partialTpAtR}R` : 'OFF'}</b> | Trail: <b>${s.trailingAtrMult > 0 ? `${s.trailingAtrMult}x ATR` : 'OFF'}</b>`,
         `Break-Even: <b>${s.breakEvenAtR > 0 ? `+${s.breakEvenAtR}R` : 'OFF'}</b> | Min SL: <b>${s.minSlPct}%</b>`,
         `Regime Filters: <b>ADX ≥ ${s.minAdx}</b> | BTC 1h: <b>${s.btcRegimeFilter ? 'ON' : 'OFF'}</b>`,
-        `Peak Equity: <b>$${s.peakEquityUsd.toFixed(2)}</b> | 24h Band: <b>${s.min24hChangePct}%-${s.max24hChangePct}%</b>`,
+        `Peak Equity: <b>$${s.peakEquityUsd.toFixed(2)}</b> | Min Vol: <b>${formatUsd(s.minVolumeUsd)}</b> | 24h Band: <b>${s.min24hChangePct}%-${s.max24hChangePct}%</b>`,
       ].join('\n'),
       { parse_mode: 'HTML' },
     );
@@ -351,9 +362,10 @@ export function createTelegramBot(deps: TelegramBotDeps) {
       await ctx.reply('Watchlist is empty. Run /scan first.');
       return;
     }
+    const { minVolumeUsd } = deps.db.getSettings();
     const gainers = latest.filter((i) => i.side === 'LONG');
     const losers = latest.filter((i) => i.side === 'SHORT');
-    await ctx.reply(formatWatchlistMessage(gainers, losers), { parse_mode: 'HTML' });
+    await ctx.reply(formatWatchlistMessage(gainers, losers, minVolumeUsd), { parse_mode: 'HTML' });
   });
 
   bot.command('scan', async (ctx) => {
@@ -365,8 +377,9 @@ export function createTelegramBot(deps: TelegramBotDeps) {
     try {
       const summary = await scanner.runScanCycle();
       const stream = scanner.getStreamStatus();
+      const { minVolumeUsd } = deps.db.getSettings();
       await ctx.reply(
-        `${formatWatchlistMessage(summary.gainers, summary.losers)}\n\n✅ Evaluated <b>${summary.evaluatedSymbols}</b> pairs | New signals: <b>${summary.newSignals.length}</b> | Errors: <b>${summary.errors}</b>\n📡 Streaming <b>${stream.watchedCount}</b> pairs live on 15m WebSocket`,
+        `${formatWatchlistMessage(summary.gainers, summary.losers, minVolumeUsd)}\n\n✅ Evaluated <b>${summary.evaluatedSymbols}</b> pairs | New signals: <b>${summary.newSignals.length}</b> | Errors: <b>${summary.errors}</b>\n📡 Streaming <b>${stream.watchedCount}</b> pairs live on 15m WebSocket`,
         { parse_mode: 'HTML' },
       );
     } catch (err) {
@@ -567,6 +580,29 @@ export function createTelegramBot(deps: TelegramBotDeps) {
       val === 0 ? 'Auto Break-Even is now <b>OFF</b>.' : `Auto Break-Even updated to <b>+${val}R</b>.`,
       { parse_mode: 'HTML' },
     );
+  });
+
+  bot.command('setadx', async (ctx) => {
+    const val = Number(ctx.match.trim());
+    if (!Number.isFinite(val) || (val !== 0 && (val < 10 || val > 50))) {
+      await ctx.reply('Usage: /setadx <n> (0 to disable, or between 10 and 50)');
+      return;
+    }
+    deps.db.setSetting('min_adx', String(val));
+    await ctx.reply(
+      val === 0 ? 'ADX trend filter is now <b>OFF</b>.' : `Min ADX filter updated to <b>${val}</b>.`,
+      { parse_mode: 'HTML' },
+    );
+  });
+
+  bot.command('setminvol', async (ctx) => {
+    const val = Number(ctx.match.trim());
+    if (!Number.isFinite(val) || val < 1_000_000 || val > 5_000_000_000) {
+      await ctx.reply('Usage: /setminvol <usd> (must be between 1000000 and 5000000000)');
+      return;
+    }
+    deps.db.setSetting('min_volume_usd', String(val));
+    await ctx.reply(`Min 24h volume updated to <b>${formatUsd(val)}</b>.`, { parse_mode: 'HTML' });
   });
 
   bot.command('preset', async (ctx) => {
