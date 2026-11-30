@@ -81,6 +81,19 @@ export interface KlineStreamOptions {
 }
 
 /**
+ * Normalizes the Binance Futures WebSocket base URL for `@kline_*` streams.
+ * Binance Futures mainnet (`fstream.binance.com`) requires the `/market` routed path
+ * for kline/market feeds; otherwise the socket opens silently with zero messages.
+ */
+export function normalizeKlineWsBaseUrl(wsBaseUrl: string): string {
+  const cleaned = wsBaseUrl.trim().replace(/\/+$/, '');
+  if (/^wss?:\/\/fstream\.binance\.com$/i.test(cleaned)) {
+    return `${cleaned}/market`;
+  }
+  return cleaned;
+}
+
+/**
  * Manages a single combined Binance Futures WebSocket connection watching `@kline_15m`
  * for all currently screened watchlist symbols.
  */
@@ -97,7 +110,7 @@ export class KlineStreamManager {
   private lastEventAt: number | null = null;
 
   constructor(options: KlineStreamOptions) {
-    this.wsBaseUrl = options.wsBaseUrl.replace(/\/+$/, '');
+    this.wsBaseUrl = normalizeKlineWsBaseUrl(options.wsBaseUrl);
     this.interval = options.interval ?? '15m';
     this.onClosedCandle = options.onClosedCandle;
   }

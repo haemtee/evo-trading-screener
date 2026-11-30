@@ -1,6 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import type { BinanceFuturesClient } from '../src/binance/client.ts';
-import { KlineStreamManager, parseKlineStreamMessage } from '../src/binance/stream.ts';
+import {
+  KlineStreamManager,
+  normalizeKlineWsBaseUrl,
+  parseKlineStreamMessage,
+} from '../src/binance/stream.ts';
 import { AppDatabase } from '../src/db/database.ts';
 import { MarketScanner } from '../src/services/scanner.ts';
 import { filterWatchlist } from '../src/strategy/screener.ts';
@@ -203,5 +207,20 @@ describe('filterWatchlist symbol hygiene', () => {
     ];
     const screened = filterWatchlist(tickers, tradable, 50_000_000, 10);
     expect(screened.gainers.map((g) => g.symbol)).toEqual(['1000PEPEUSDT', 'BTCUSDT']);
+  });
+
+  test('normalizeKlineWsBaseUrl appends /market for fstream.binance.com mainnet', () => {
+    expect(normalizeKlineWsBaseUrl('wss://fstream.binance.com')).toBe(
+      'wss://fstream.binance.com/market',
+    );
+    expect(normalizeKlineWsBaseUrl('wss://fstream.binance.com/')).toBe(
+      'wss://fstream.binance.com/market',
+    );
+    expect(normalizeKlineWsBaseUrl('wss://fstream.binance.com/market')).toBe(
+      'wss://fstream.binance.com/market',
+    );
+    expect(normalizeKlineWsBaseUrl('wss://fstream.binancefuture.com')).toBe(
+      'wss://fstream.binancefuture.com',
+    );
   });
 });
