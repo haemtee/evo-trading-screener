@@ -29,6 +29,7 @@ export function filterWatchlist(
 
   const eligible = tickers.filter(
     (t) =>
+      /^[A-Z0-9]+USDT$/.test(t.symbol) &&
       tradableSymbols.has(t.symbol) &&
       Number.isFinite(t.quoteVolume) &&
       t.quoteVolume >= minVolumeUsd &&

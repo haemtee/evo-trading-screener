@@ -335,8 +335,13 @@ export function createTelegramBot(deps: TelegramBotDeps) {
     const utcDayStart = new Date().setUTCHours(0, 0, 0, 0);
     const todayNetPnl = deps.db.getDailyNetPnl(utcDayStart);
     const stream = scanner?.getStreamStatus();
+    const tickInfo = stream
+      ? stream.lastEventAt !== null
+        ? `last tick ${formatDuration(Date.now() - stream.lastEventAt)} ago`
+        : 'no tick yet'
+      : '';
     const streamLine = stream
-      ? `Live 15m Stream: <b>${stream.connected ? 'CONNECTED' : 'DISCONNECTED'}</b> (${stream.watchedCount} pairs)`
+      ? `Live 15m Stream: <b>${stream.connected ? 'CONNECTED' : 'DISCONNECTED'}</b> (${stream.watchedCount} pairs | ${tickInfo})`
       : 'Live 15m Stream: <b>N/A</b>';
     await ctx.reply(
       [

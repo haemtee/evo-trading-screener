@@ -277,8 +277,14 @@ export class MarketScanner {
     });
 
     if (!detected) return null;
-    if (settings.btcRegimeFilter && !(await this.checkBtcRegime(side))) return null;
-    if (!(await this.checkHtfAlignment(symbol, side, settings.emaPeriod))) return null;
+    if (settings.btcRegimeFilter && !(await this.checkBtcRegime(side))) {
+      console.log(`[Scanner] ${symbol} ${side} (${detected.pattern}) blocked by BTC 1h regime`);
+      return null;
+    }
+    if (!(await this.checkHtfAlignment(symbol, side, settings.emaPeriod))) {
+      console.log(`[Scanner] ${symbol} ${side} (${detected.pattern}) blocked by 1h HTF EMA`);
+      return null;
+    }
 
     const inserted = this.db.insertSignalIfNew(detected);
     if (!inserted) return null;

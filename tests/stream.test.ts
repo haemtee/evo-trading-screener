@@ -3,6 +3,7 @@ import type { BinanceFuturesClient } from '../src/binance/client.ts';
 import { KlineStreamManager, parseKlineStreamMessage } from '../src/binance/stream.ts';
 import { AppDatabase } from '../src/db/database.ts';
 import { MarketScanner } from '../src/services/scanner.ts';
+import { filterWatchlist } from '../src/strategy/screener.ts';
 import type { Candle, SignalRecord, SymbolFilter, Ticker24h } from '../src/types.ts';
 
 function buildUptrendSeed(count = 33): Candle[] {
@@ -189,5 +190,18 @@ describe('MarketScanner live stream integration', () => {
     expect(emittedSignals).toHaveLength(1);
 
     db.close();
+  });
+});
+
+describe('filterWatchlist symbol hygiene', () => {
+  test('excludes non-ASCII symbols while keeping alphanumeric USDT pairs', () => {
+    const tradable = new Set(['BTCUSDT', '1000PEPEUSDT', '我踏马来了USDT']);
+    const tickers: Ticker24h[] = [
+      { symbol: 'BTCUSDT', priceChangePercent: 10, lastPrice: 90000, quoteVolume: 100_000_000 },
+      { symbol: '1000PEPEUSDT', priceChangePercent: 12, lastPrice: 0.02, quoteVolume: 80_000_000 },
+      { symbol: '我踏马来了USDT', priceChangePercent: 15, lastPrice: 0.5, quoteVolume: 90_000_000 },
+    ];
+    const screened = filterWatchlist(tickers, tradable, 50_000_000, 10);
+    expect(screened.gainers.map((g) => g.symbol)).toEqual(['1000PEPEUSDT', 'BTCUSDT']);
   });
 });
