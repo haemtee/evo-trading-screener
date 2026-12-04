@@ -255,4 +255,45 @@ describe('detectMomentumSignal', () => {
     expect(isBtcRegimeAligned(downBtc, 'SHORT')).toBe(true);
     expect(isBtcRegimeAligned(downBtc, 'LONG')).toBe(false);
   });
+
+  test('rejects excessive SL (> maxSlPct) and clamps SHORT takeProfit to positive price', () => {
+    const base = buildDowntrendBase(32);
+    const last = base[base.length - 1]!;
+    const prevRed: Candle = {
+      openTime: 32 * 900_000,
+      open: last.close,
+      high: last.close + 0.1,
+      low: last.close - 0.3,
+      close: last.close - 0.2,
+      volume: 1000,
+      closeTime: 33 * 900_000 - 1,
+      quoteVolume: 100_000,
+    };
+    const currMarubozu: Candle = {
+      openTime: 33 * 900_000,
+      open: prevRed.close,
+      high: prevRed.close + 0.05,
+      low: prevRed.close - 1.25,
+      close: prevRed.close - 1.2,
+      volume: 1800,
+      closeTime: 34 * 900_000 - 1,
+      quoteVolume: 180_000,
+    };
+
+    // Tight maxSlPct (0.5%) rejects ~1.3% SL
+    expect(
+      detectMomentumSignal([...base, prevRed, currMarubozu], 'SHORT', {
+        symbol: 'ENAUSDT',
+        maxSlPct: 0.005,
+      }),
+    ).toBeNull();
+
+    // Extreme rrRatio (100R) on SHORT must clamp TP >= 15% of entryPrice instead of negative
+    const clamped = detectMomentumSignal([...base, prevRed, currMarubozu], 'SHORT', {
+      symbol: 'ENAUSDT',
+      rrRatio: 100,
+    });
+    expect(clamped).not.toBeNull();
+    expect(clamped!.takeProfit).toBeCloseTo(clamped!.entryPrice * 0.15, 6);
+  });
 });

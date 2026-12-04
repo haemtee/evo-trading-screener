@@ -148,6 +148,7 @@ export class TradeExecutor {
         if (adjustedTp >= fillPrice) {
           adjustedTp = fillPrice - riskDistance * settings.rrRatio;
         }
+        adjustedTp = Math.max(filter.tickSize, fillPrice * 0.15, adjustedTp);
       }
 
       const slPriceStr = formatStep(adjustedSl, filter.tickSize);

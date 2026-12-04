@@ -14,6 +14,7 @@ export interface DetectorOptions {
   minVolumeMultiplier?: number;
   minAvgVolumeMultiplier?: number;
   minSlPct?: number;
+  maxSlPct?: number;
   minSlAtrMult?: number;
   maxCandleAtrMult?: number;
   maxEmaDistancePct?: number;
@@ -35,6 +36,7 @@ const DEFAULT_OPTS: Required<DetectorOptions> = {
   minVolumeMultiplier: 1.2,
   minAvgVolumeMultiplier: 1.5,
   minSlPct: 0.01, // 1.0% minimum SL distance
+  maxSlPct: 0.08, // 8.0% maximum SL distance
   minSlAtrMult: 1.0,
   maxCandleAtrMult: 3.0,
   maxEmaDistancePct: 0.04, // 4% from EMA21
@@ -258,12 +260,15 @@ export function detectMomentumSignal(
   const riskPerUnit = Math.abs(entryPrice - stopLoss);
   if (riskPerUnit <= 0) return null;
 
-  // Enforce minimum SL distance (% and ATR) to avoid fee/noise stop-outs
+  // Enforce minimum and maximum SL distance (% and ATR)
   if (riskPerUnit / entryPrice < opts.minSlPct) return null;
+  if (opts.maxSlPct > 0 && riskPerUnit / entryPrice > opts.maxSlPct) return null;
   if (riskPerUnit < atrCurr * opts.minSlAtrMult) return null;
 
   const takeProfit =
-    side === 'LONG' ? entryPrice + riskPerUnit * opts.rrRatio : entryPrice - riskPerUnit * opts.rrRatio;
+    side === 'LONG'
+      ? entryPrice + riskPerUnit * opts.rrRatio
+      : Math.max(entryPrice * 0.15, entryPrice - riskPerUnit * opts.rrRatio);
 
   return {
     symbol: opts.symbol,

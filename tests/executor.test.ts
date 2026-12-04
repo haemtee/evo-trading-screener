@@ -145,4 +145,53 @@ describe('TradeExecutor safety & dynamic risk', () => {
     expect(res.trade?.quantity).toBe(21);
     db.close();
   });
+
+  test('clamps SHORT takeProfit to a positive price when signal takeProfit is <= 0', async () => {
+    const db = new AppDatabase(':memory:');
+    const sig = db.insertSignalIfNew({
+      symbol: 'EVAAUSDT',
+      side: 'SHORT',
+      pattern: 'BEARISH_MARUBOZU',
+      candleOpenTime: 1_700_000_000_000,
+      entryPrice: 10,
+      stopLoss: 12,
+      takeProfit: -2,
+      ema21: 11,
+      volumeRatio: 2,
+      bodyRatio: 0.9,
+    })!;
+
+    let sentTpTrigger = '';
+    const fakeBinance = {
+      async getDemoExchangeInfo() {
+        return new Map([['EVAAUSDT', makeFilter('EVAAUSDT')]]);
+      },
+      async getUsdtBalance() {
+        return { balance: 120, availableBalance: 120, crossUnPnl: 0 };
+      },
+      async getOpenPositions() {
+        return [];
+      },
+      async setMarginType() {},
+      async setLeverage() {},
+      async placeMarketOrder() {
+        return { orderId: 10, symbol: 'EVAAUSDT', status: 'FILLED', avgPrice: '10', executedQty: '0.6', origQty: '0.6' };
+      },
+      async placeStopLossOrder() {
+        return { algoId: 201, symbol: 'EVAAUSDT' };
+      },
+      async placeTakeProfitOrder(_sym: string, _side: string, triggerPrice: string) {
+        sentTpTrigger = triggerPrice;
+        return { algoId: 202, symbol: 'EVAAUSDT' };
+      },
+    } as unknown as BinanceFuturesClient;
+
+    const executor = new TradeExecutor(fakeBinance, db);
+    const res = await executor.executeSignal(sig.id);
+
+    expect(res.ok).toBe(true);
+    expect(Number(sentTpTrigger)).toBeGreaterThan(0);
+    expect(Number(sentTpTrigger)).toBeCloseTo(1.5, 2);
+    db.close();
+  });
 });
