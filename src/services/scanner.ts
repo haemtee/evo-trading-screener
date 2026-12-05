@@ -464,20 +464,22 @@ export class MarketScanner {
                 const formattedBe = formatStep(nextSl, tickSize);
 
                 if (shouldMoveBe) {
-                  if (currentSlOrderId) {
-                    try {
-                      await this.binance.cancelAlgoOrder(trade.symbol, currentSlOrderId);
-                    } catch {
-                      // Ignore if old SL was already cancelled
-                    }
-                  }
-                  const newSlOrder = await this.binance.placeStopLossOrder(
-                    trade.symbol,
+                  const replaced = await this.replaceStopLossSafely({
+                    symbol: trade.symbol,
+                    side: trade.side,
                     closeSide,
-                    formattedBe,
-                  );
-                  currentSl = Number(formattedBe);
-                  currentSlOrderId = String(newSlOrder.algoId);
+                    currentSl,
+                    currentSlOrderId,
+                    newSlPriceStr: formattedBe,
+                    positionAmt: livePos.positionAmt,
+                    tickSize,
+                    stepSize,
+                  });
+                  if (!replaced) {
+                    continue;
+                  }
+                  currentSl = replaced.stopLoss;
+                  currentSlOrderId = replaced.slOrderId;
                 }
 
                 this.db.markTradePartialTp(trade.id, remQty, currentSl, currentSlOrderId);
@@ -505,24 +507,25 @@ export class MarketScanner {
           if (bePrice !== null) {
             const formattedBe = formatStep(bePrice, tickSize);
             try {
-              if (currentSlOrderId) {
-                try {
-                  await this.binance.cancelAlgoOrder(trade.symbol, currentSlOrderId);
-                } catch {
-                  // Ignore if old SL was already cancelled
-                }
-              }
-              const newSlOrder = await this.binance.placeStopLossOrder(
-                trade.symbol,
+              const replaced = await this.replaceStopLossSafely({
+                symbol: trade.symbol,
+                side: trade.side,
                 closeSide,
-                formattedBe,
-              );
-              currentSl = Number(formattedBe);
-              currentSlOrderId = String(newSlOrder.algoId);
-              beMoved = true;
-              this.db.markTradeBreakEven(trade.id, currentSl, currentSlOrderId);
-              if (this.callbacks.onBreakEvenMoved) {
-                await this.callbacks.onBreakEvenMoved(trade.symbol, trade.side, currentSl);
+                currentSl,
+                currentSlOrderId,
+                newSlPriceStr: formattedBe,
+                positionAmt: livePos.positionAmt,
+                tickSize,
+                stepSize,
+              });
+              if (replaced) {
+                currentSl = replaced.stopLoss;
+                currentSlOrderId = replaced.slOrderId;
+                beMoved = true;
+                this.db.markTradeBreakEven(trade.id, currentSl, currentSlOrderId);
+                if (this.callbacks.onBreakEvenMoved) {
+                  await this.callbacks.onBreakEvenMoved(trade.symbol, trade.side, currentSl);
+                }
               }
             } catch (err) {
               console.error(`[Scanner] Break-even move failed for ${trade.symbol}:`, err);
@@ -554,22 +557,22 @@ export class MarketScanner {
               });
               if (trailPrice !== null) {
                 const formattedTrail = formatStep(trailPrice, tickSize);
-                if (currentSlOrderId) {
-                  try {
-                    await this.binance.cancelAlgoOrder(trade.symbol, currentSlOrderId);
-                  } catch {
-                    // Ignore
-                  }
-                }
-                const newSlOrder = await this.binance.placeStopLossOrder(
-                  trade.symbol,
+                const replaced = await this.replaceStopLossSafely({
+                  symbol: trade.symbol,
+                  side: trade.side,
                   closeSide,
-                  formattedTrail,
-                );
-                const newSlNum = Number(formattedTrail);
-                this.db.updateTradeTrailingSl(trade.id, newSlNum, String(newSlOrder.algoId), newPeak);
-                if (this.callbacks.onTrailingSlMoved) {
-                  await this.callbacks.onTrailingSlMoved(trade.symbol, trade.side, newSlNum);
+                  currentSl,
+                  currentSlOrderId,
+                  newSlPriceStr: formattedTrail,
+                  positionAmt: livePos.positionAmt,
+                  tickSize,
+                  stepSize,
+                });
+                if (replaced) {
+                  this.db.updateTradeTrailingSl(trade.id, replaced.stopLoss, replaced.slOrderId, newPeak);
+                  if (this.callbacks.onTrailingSlMoved) {
+                    await this.callbacks.onTrailingSlMoved(trade.symbol, trade.side, replaced.stopLoss);
+                  }
                 }
               }
             }
@@ -580,6 +583,66 @@ export class MarketScanner {
       }
     } catch (err) {
       console.error('[Scanner] Position sync failed:', err);
+    }
+  }
+
+  private async replaceStopLossSafely(params: {
+    symbol: string;
+    side: Side;
+    closeSide: 'BUY' | 'SELL';
+    currentSl: number;
+    currentSlOrderId: string | null;
+    newSlPriceStr: string;
+    positionAmt: number;
+    tickSize: number;
+    stepSize: number;
+  }): Promise<{ stopLoss: number; slOrderId: string } | null> {
+    if (params.currentSlOrderId) {
+      try {
+        await this.binance.cancelAlgoOrder(params.symbol, params.currentSlOrderId);
+      } catch {
+        // Ignore if old SL was already cancelled
+      }
+    }
+
+    try {
+      const order = await this.binance.placeStopLossOrder(
+        params.symbol,
+        params.closeSide,
+        params.newSlPriceStr,
+      );
+      return { stopLoss: Number(params.newSlPriceStr), slOrderId: String(order.algoId) };
+    } catch (err) {
+      console.error(`[Scanner] New SL placement failed for ${params.symbol}, restoring fallback SL:`, err);
+      try {
+        const freshMark = await this.binance.getDemoMarkPrice(params.symbol);
+        const fallback =
+          params.side === 'LONG'
+            ? Math.min(params.currentSl, freshMark * 0.995)
+            : Math.max(params.currentSl, freshMark * 1.005);
+        const fallbackStr = formatStep(fallback, params.tickSize);
+        const order = await this.binance.placeStopLossOrder(
+          params.symbol,
+          params.closeSide,
+          fallbackStr,
+        );
+        return { stopLoss: Number(fallbackStr), slOrderId: String(order.algoId) };
+      } catch (fallbackErr) {
+        console.error(
+          `[Scanner] Fallback SL failed for ${params.symbol}; emergency-closing position:`,
+          fallbackErr,
+        );
+        try {
+          await this.binance.closePositionMarket(
+            params.symbol,
+            params.positionAmt,
+            String(params.stepSize),
+          );
+        } catch {
+          // Best-effort emergency close
+        }
+        return null;
+      }
     }
   }
 }

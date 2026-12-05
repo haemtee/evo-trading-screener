@@ -114,6 +114,19 @@ export class TradeExecutor {
         };
       }
 
+      // Pre-entry price deviation guard: abort if live mark price moved > 1.5% from signal
+      const liveMark = await this.binance.getDemoMarkPrice(signal.symbol);
+      if (Number.isFinite(liveMark) && liveMark > 0 && signal.entryPrice > 0) {
+        const deviationPct = Math.abs(liveMark - signal.entryPrice) / signal.entryPrice;
+        if (deviationPct > 0.015) {
+          this.db.updateSignalStatus(signal.id, 'SKIPPED');
+          return {
+            ok: false,
+            error: `Price deviated ${(deviationPct * 100).toFixed(2)}% from signal (${signal.entryPrice} -> ${liveMark}); execution skipped.`,
+          };
+        }
+      }
+
       await this.binance.setMarginType(signal.symbol, 'ISOLATED');
       await this.binance.setLeverage(signal.symbol, settings.leverage);
 
@@ -128,13 +141,13 @@ export class TradeExecutor {
           ? Number(entryOrder.avgPrice)
           : await this.binance.getDemoMarkPrice(signal.symbol);
 
-      // Re-anchor SL/TP if demo mark/fill price differs from marketDataUrl signal price
-      // so Binance Demo does not reject with -2021 ("Order would immediately trigger")
+      // Re-anchor SL/TP and enforce strict SL risk cap so fill slippage never widens SL beyond riskDistance
       const riskDistance = Math.abs(signal.entryPrice - signal.stopLoss);
       let adjustedSl = signal.stopLoss;
       let adjustedTp = signal.takeProfit;
 
       if (signal.side === 'LONG') {
+        adjustedSl = Math.max(adjustedSl, fillPrice - riskDistance);
         if (adjustedSl >= fillPrice) {
           adjustedSl = fillPrice - riskDistance;
         }
@@ -142,6 +155,7 @@ export class TradeExecutor {
           adjustedTp = fillPrice + riskDistance * settings.rrRatio;
         }
       } else {
+        adjustedSl = Math.min(adjustedSl, fillPrice + riskDistance);
         if (adjustedSl <= fillPrice) {
           adjustedSl = fillPrice + riskDistance;
         }
@@ -207,7 +221,7 @@ export class TradeExecutor {
         entryPrice: fillPrice,
         stopLoss: finalSlPrice,
         takeProfit: Number(tpPriceStr),
-        riskUsd: sizing.actualRiskUsd,
+        riskUsd: sizing.quantity * Math.abs(fillPrice - finalSlPrice),
         leverage: settings.leverage,
         entryOrderId: String(entryOrder.orderId),
         slOrderId,
