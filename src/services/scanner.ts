@@ -10,7 +10,7 @@ import { computeBreakEvenSl, computeTrailingSl } from '../strategy/guards.ts';
 import { calculateATR } from '../strategy/indicators.ts';
 import { formatStep, roundStep } from '../strategy/risk.ts';
 import { filterWatchlist } from '../strategy/screener.ts';
-import type { Candle, Side, SignalRecord, WatchlistItem } from '../types.ts';
+import type { Candle, ManualWatchItem, Side, SignalRecord, WatchlistItem } from '../types.ts';
 
 export interface ClosedTradeSummary {
   symbol: string;
@@ -102,6 +102,8 @@ export class MarketScanner {
   private running = false;
 
   private readonly watchedSides = new Map<string, Side>();
+  private readonly autoWatchedSides = new Map<string, Side>();
+  private readonly manualWatchSymbols = new Set<string>();
   private readonly candleBuffers = new Map<string, Candle[]>();
   private readonly stream: KlineStreamManager;
   private readonly watchlistRefreshMinutes: number;
@@ -116,6 +118,7 @@ export class MarketScanner {
       onBreakEvenMoved?: (symbol: string, side: Side, newSl: number) => Promise<void>;
       onPartialTpTaken?: (symbol: string, side: Side, qtyClosed: number, newSl: number) => Promise<void>;
       onTrailingSlMoved?: (symbol: string, side: Side, newSl: number) => Promise<void>;
+      onManualWatchExpired?: (item: ManualWatchItem) => Promise<void>;
     },
     options: MarketScannerOptions = {},
   ) {
@@ -142,6 +145,7 @@ export class MarketScanner {
     this.isScanning = true;
 
     try {
+      await this.pruneExpiredManualWatches();
       const settings = this.db.getSettings();
       const [filters, tickers] = await Promise.all([
         this.binance.getDemoExchangeInfo(),
@@ -164,18 +168,36 @@ export class MarketScanner {
       const allWatchlist = [...gainers, ...losers];
       this.db.saveWatchlist(allWatchlist);
 
-      // Update watchedSides map and prune stale candle buffers
+      // Update watchedSides map (merging active manual watches) and prune stale candle buffers
+      this.autoWatchedSides.clear();
       this.watchedSides.clear();
       for (const item of allWatchlist) {
+        this.autoWatchedSides.set(item.symbol, item.side);
         this.watchedSides.set(item.symbol, item.side);
       }
+
+      const activeManual = this.db.getActiveManualWatches();
+      this.manualWatchSymbols.clear();
+      const extraManualItems: Array<{ symbol: string; side: Side }> = [];
+      for (const m of activeManual) {
+        this.manualWatchSymbols.add(m.symbol);
+        if (!this.watchedSides.has(m.symbol)) {
+          extraManualItems.push({ symbol: m.symbol, side: m.side });
+        }
+        this.watchedSides.set(m.symbol, m.side);
+      }
+
       for (const cachedSymbol of this.candleBuffers.keys()) {
         if (!this.watchedSides.has(cachedSymbol)) {
           this.candleBuffers.delete(cachedSymbol);
         }
       }
 
-      const symbolsToSeed = allWatchlist.filter(
+      const allTargets: Array<{ symbol: string; side: Side }> = [
+        ...allWatchlist.map((w) => ({ symbol: w.symbol, side: w.side })),
+        ...extraManualItems,
+      ];
+      const symbolsToSeed = allTargets.filter(
         (item) => forceReseed || !this.candleBuffers.has(item.symbol),
       );
 
@@ -201,7 +223,8 @@ export class MarketScanner {
               minAdx: settings.minAdx,
             });
             if (!detected) return null;
-            if (settings.btcRegimeFilter && !(await this.checkBtcRegime(item.side))) {
+            const allowNeutral = this.manualWatchSymbols.has(item.symbol);
+            if (settings.btcRegimeFilter && !(await this.checkBtcRegime(item.side, allowNeutral))) {
               return null;
             }
             return (await this.checkHtfAlignment(item.symbol, item.side, settings.emaPeriod))
@@ -218,6 +241,10 @@ export class MarketScanner {
           if (res.value) {
             const inserted = this.db.insertSignalIfNew(res.value);
             if (inserted) {
+              if (this.manualWatchSymbols.has(inserted.symbol)) {
+                this.db.removeManualWatch(inserted.symbol);
+                this.manualWatchSymbols.delete(inserted.symbol);
+              }
               newSignals.push(inserted);
             }
           }
@@ -245,10 +272,77 @@ export class MarketScanner {
     }
   }
 
+  async addManualWatch(
+    rawSymbol: string,
+    side: Side,
+    durationMs = 3_600_000,
+    now = Date.now(),
+  ): Promise<ManualWatchItem> {
+    const cleaned = rawSymbol.trim().toUpperCase();
+    const symbol = cleaned.endsWith('USDT') ? cleaned : `${cleaned}USDT`;
+    if (!/^[A-Z0-9]+USDT$/.test(symbol)) {
+      throw new Error(`Invalid symbol "${rawSymbol}". Use e.g. SOLUSDT or SOL.`);
+    }
+
+    const filters = await this.binance.getDemoExchangeInfo();
+    if (!filters.has(symbol)) {
+      throw new Error(`${symbol} is not tradable on Binance Futures.`);
+    }
+
+    const item = this.db.upsertManualWatch(symbol, side, durationMs, now);
+    this.manualWatchSymbols.add(symbol);
+    this.watchedSides.set(symbol, side);
+
+    if (!this.candleBuffers.has(symbol)) {
+      const candles = await this.binance.getKlines(symbol, '15m', 60);
+      if (candles.length >= 2) {
+        this.candleBuffers.set(symbol, candles.slice(0, -1).slice(-MAX_BUFFER_CANDLES));
+      }
+    }
+
+    const settings = this.db.getSettings();
+    if (settings.scannerEnabled) {
+      this.stream.updateSymbols([...this.watchedSides.keys()]);
+    }
+
+    return item;
+  }
+
+  async pruneExpiredManualWatches(now = Date.now()): Promise<ManualWatchItem[]> {
+    const expired = this.db.pruneExpiredManualWatches(now);
+    if (expired.length === 0) return [];
+
+    let streamChanged = false;
+    for (const item of expired) {
+      this.manualWatchSymbols.delete(item.symbol);
+      const autoSide = this.autoWatchedSides.get(item.symbol);
+      if (autoSide) {
+        this.watchedSides.set(item.symbol, autoSide);
+      } else {
+        this.watchedSides.delete(item.symbol);
+        this.candleBuffers.delete(item.symbol);
+        streamChanged = true;
+      }
+    }
+
+    if (streamChanged && this.db.getSettings().scannerEnabled) {
+      this.stream.updateSymbols([...this.watchedSides.keys()]);
+    }
+
+    for (const item of expired) {
+      if (this.callbacks.onManualWatchExpired) {
+        await this.callbacks.onManualWatchExpired(item);
+      }
+    }
+
+    return expired;
+  }
+
   /**
    * Processes a real-time closed 15m candle from the WebSocket stream for a watched coin.
    */
   async handleClosedCandle(symbol: string, candle: Candle): Promise<SignalRecord | null> {
+    await this.pruneExpiredManualWatches();
     const settings = this.db.getSettings();
     if (!settings.scannerEnabled) return null;
 
@@ -277,7 +371,8 @@ export class MarketScanner {
     });
 
     if (!detected) return null;
-    if (settings.btcRegimeFilter && !(await this.checkBtcRegime(side))) {
+    const isManual = this.manualWatchSymbols.has(symbol);
+    if (settings.btcRegimeFilter && !(await this.checkBtcRegime(side, isManual))) {
       console.log(`[Scanner] ${symbol} ${side} (${detected.pattern}) blocked by BTC 1h regime`);
       return null;
     }
@@ -288,6 +383,20 @@ export class MarketScanner {
 
     const inserted = this.db.insertSignalIfNew(detected);
     if (!inserted) return null;
+
+    if (isManual) {
+      this.db.removeManualWatch(symbol);
+      this.manualWatchSymbols.delete(symbol);
+      if (!this.autoWatchedSides.has(symbol)) {
+        this.watchedSides.delete(symbol);
+        this.candleBuffers.delete(symbol);
+        if (settings.scannerEnabled) {
+          this.stream.updateSymbols([...this.watchedSides.keys()]);
+        }
+      } else {
+        this.watchedSides.set(symbol, this.autoWatchedSides.get(symbol)!);
+      }
+    }
 
     await this.callbacks.onSignal(inserted);
     return inserted;
@@ -303,7 +412,7 @@ export class MarketScanner {
     }
   }
 
-  private async checkBtcRegime(side: Side): Promise<boolean> {
+  private async checkBtcRegime(side: Side, allowNeutral = false): Promise<boolean> {
     const now = Date.now();
     try {
       if (!this.btcRegimeCache || now - this.btcRegimeCache.fetchedAt > 300_000) {
@@ -311,7 +420,7 @@ export class MarketScanner {
         const closed = raw.length > 1 ? raw.slice(0, -1) : raw;
         this.btcRegimeCache = { fetchedAt: now, candles: closed };
       }
-      return isBtcRegimeAligned(this.btcRegimeCache.candles, side);
+      return isBtcRegimeAligned(this.btcRegimeCache.candles, side, 21, 50, allowNeutral);
     } catch {
       return false;
     }
@@ -365,6 +474,7 @@ export class MarketScanner {
 
   private async syncOpenTrades(): Promise<void> {
     try {
+      await this.pruneExpiredManualWatches();
       const openTrades = this.db.getOpenTrades();
       if (openTrades.length === 0) return;
 

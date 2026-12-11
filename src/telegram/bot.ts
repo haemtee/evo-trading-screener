@@ -7,7 +7,7 @@ import {
   type MarketScanner,
   summarizeClosedUserTrades,
 } from '../services/scanner.ts';
-import type { Candle, Side, SignalRecord, WatchlistItem } from '../types.ts';
+import type { Candle, ManualWatchItem, Side, SignalRecord, WatchlistItem } from '../types.ts';
 
 export interface TelegramBotDeps {
   token: string;
@@ -22,6 +22,8 @@ export const ADMIN_BOT_COMMANDS = [
   { command: 'start', description: 'Show bot overview & commands' },
   { command: 'status', description: 'Show scanner, stream & risk settings' },
   { command: 'watchlist', description: 'Show Top Gainers & Losers watchlist' },
+  { command: 'wbuy', description: 'Watch a coin for LONG for 1 hour' },
+  { command: 'wsell', description: 'Watch a coin for SHORT for 1 hour' },
   { command: 'scan', description: 'Run immediate 15m screener scan' },
   { command: 'balance', description: 'Show Binance Futures Demo USDT balance' },
   { command: 'positions', description: 'Show open demo positions & Close buttons' },
@@ -125,10 +127,22 @@ export function formatWatchlistMessage(
   gainers: WatchlistItem[],
   losers: WatchlistItem[],
   minVolumeUsd = 5_000_000,
+  manualWatches: ManualWatchItem[] = [],
+  now = Date.now(),
 ): string {
   const lines: string[] = [
     `📊 <b>Futures Screener Watchlist (24h Vol &gt; ${formatUsd(minVolumeUsd)})</b>\n`,
   ];
+
+  if (manualWatches.length > 0) {
+    lines.push('⏱️ <b>MANUAL WATCH (1H)</b>');
+    manualWatches.forEach((m, idx) => {
+      const rem = formatDuration(Math.max(0, m.expiresAt - now));
+      const sideBadge = m.side === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
+      lines.push(`  ${idx + 1}. <b>${m.symbol}</b> (${sideBadge}) | ${rem} left`);
+    });
+    lines.push('');
+  }
 
   lines.push('🟢 <b>TOP GAINERS (LONG)</b>');
   if (gainers.length === 0) {
@@ -296,6 +310,14 @@ export function createTelegramBot(deps: TelegramBotDeps) {
     );
   }
 
+  async function notifyManualWatchExpired(item: ManualWatchItem): Promise<void> {
+    await bot.api.sendMessage(
+      targetChatId,
+      `⏱️ <b>Watch Expired:</b> ${item.symbol} (${item.side}) — no valid setup in 1h, removed from watchlist.`,
+      { parse_mode: 'HTML' },
+    );
+  }
+
   bot.command(['start', 'help'], async (ctx) => {
     const s = deps.db.getSettings();
     await ctx.reply(
@@ -304,6 +326,8 @@ export function createTelegramBot(deps: TelegramBotDeps) {
         '',
         '<b>Screening &amp; Signals:</b>',
         `/watchlist — Top Gainers &amp; Losers (24h Vol &gt; ${formatUsd(s.minVolumeUsd)})`,
+        '/wbuy &lt;SYMBOL&gt; — Watch coin for LONG for 1 hour',
+        '/wsell &lt;SYMBOL&gt; — Watch coin for SHORT for 1 hour',
         '/scan — Run immediate 15m momentum scan',
         '',
         `<b>${modeLabel} Account:</b>`,
@@ -363,15 +387,46 @@ export function createTelegramBot(deps: TelegramBotDeps) {
 
   bot.command('watchlist', async (ctx) => {
     const latest = deps.db.getLatestWatchlist();
-    if (latest.length === 0) {
+    const manualWatches = deps.db.getActiveManualWatches();
+    if (latest.length === 0 && manualWatches.length === 0) {
       await ctx.reply('Watchlist is empty. Run /scan first.');
       return;
     }
     const { minVolumeUsd } = deps.db.getSettings();
     const gainers = latest.filter((i) => i.side === 'LONG');
     const losers = latest.filter((i) => i.side === 'SHORT');
-    await ctx.reply(formatWatchlistMessage(gainers, losers, minVolumeUsd), { parse_mode: 'HTML' });
+    await ctx.reply(formatWatchlistMessage(gainers, losers, minVolumeUsd, manualWatches), {
+      parse_mode: 'HTML',
+    });
   });
+
+  async function handleManualWatchCommand(ctx: { match: string; reply: (text: string, opts?: { parse_mode: 'HTML' }) => Promise<unknown> }, side: Side) {
+    if (!scanner) {
+      await ctx.reply('Scanner is not initialized.');
+      return;
+    }
+    const raw = ctx.match.trim();
+    if (!raw) {
+      await ctx.reply(`Usage: /${side === 'LONG' ? 'wbuy' : 'wsell'} &lt;SYMBOL&gt; (e.g. SOLUSDT)`, {
+        parse_mode: 'HTML',
+      });
+      return;
+    }
+    try {
+      const item = await scanner.addManualWatch(raw, side, 3_600_000);
+      const badge = side === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
+      await ctx.reply(
+        `👁️ <b>Manual Watch Added (1h):</b> <b>${item.symbol}</b> (${badge})\nStreaming 15m live — will auto-remove after 1h if no valid setup.`,
+        { parse_mode: 'HTML' },
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await ctx.reply(`❌ ${escapeHtml(msg)}`, { parse_mode: 'HTML' });
+    }
+  }
+
+  bot.command('wbuy', async (ctx) => handleManualWatchCommand(ctx, 'LONG'));
+  bot.command('wsell', async (ctx) => handleManualWatchCommand(ctx, 'SHORT'));
 
   bot.command('scan', async (ctx) => {
     if (!scanner) {
@@ -383,8 +438,9 @@ export function createTelegramBot(deps: TelegramBotDeps) {
       const summary = await scanner.runScanCycle();
       const stream = scanner.getStreamStatus();
       const { minVolumeUsd } = deps.db.getSettings();
+      const manualWatches = deps.db.getActiveManualWatches();
       await ctx.reply(
-        `${formatWatchlistMessage(summary.gainers, summary.losers, minVolumeUsd)}\n\n✅ Evaluated <b>${summary.evaluatedSymbols}</b> pairs | New signals: <b>${summary.newSignals.length}</b> | Errors: <b>${summary.errors}</b>\n📡 Streaming <b>${stream.watchedCount}</b> pairs live on 15m WebSocket`,
+        `${formatWatchlistMessage(summary.gainers, summary.losers, minVolumeUsd, manualWatches)}\n\n✅ Evaluated <b>${summary.evaluatedSymbols}</b> pairs | New signals: <b>${summary.newSignals.length}</b> | Errors: <b>${summary.errors}</b>\n📡 Streaming <b>${stream.watchedCount}</b> pairs live on 15m WebSocket`,
         { parse_mode: 'HTML' },
       );
     } catch (err) {
@@ -753,6 +809,7 @@ export function createTelegramBot(deps: TelegramBotDeps) {
     notifyBreakEvenMoved,
     notifyPartialTpTaken,
     notifyTrailingSlMoved,
+    notifyManualWatchExpired,
     registerAdminCommands,
     attachScanner(s: MarketScanner) {
       scanner = s;

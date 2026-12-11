@@ -224,3 +224,125 @@ describe('filterWatchlist symbol hygiene', () => {
     );
   });
 });
+
+describe('MarketScanner manual watch 1h lifecycle', () => {
+  test('adds manual watch, allows sideways BTC, removes on signal, and expires after 1h', async () => {
+    const db = new AppDatabase(':memory:');
+    const seed = buildUptrendSeed(33);
+    const lastClosed = seed[seed.length - 1]!;
+    const prevRed: Candle = {
+      openTime: 33 * 900_000,
+      open: lastClosed.close + 0.3,
+      high: lastClosed.close + 0.4,
+      low: lastClosed.close - 0.9,
+      close: lastClosed.close - 0.7,
+      volume: 1000,
+      closeTime: 34 * 900_000 - 1,
+      quoteVolume: 100_000,
+    };
+    const formingCandle: Candle = {
+      openTime: 34 * 900_000,
+      open: prevRed.close,
+      high: prevRed.close + 0.1,
+      low: prevRed.close - 0.1,
+      close: prevRed.close + 0.05,
+      volume: 200,
+      closeTime: 35 * 900_000 - 1,
+      quoteVolume: 20_000,
+    };
+
+    const filters = new Map<string, SymbolFilter>([
+      [
+        'SOLUSDT',
+        {
+          symbol: 'SOLUSDT',
+          tickSize: 0.01,
+          stepSize: 0.1,
+          minQty: 0.1,
+          maxQty: 1000,
+          minNotional: 5,
+          pricePrecision: 2,
+          quantityPrecision: 1,
+        },
+      ],
+      [
+        'ETHUSDT',
+        {
+          symbol: 'ETHUSDT',
+          tickSize: 0.01,
+          stepSize: 0.01,
+          minQty: 0.01,
+          maxQty: 1000,
+          minNotional: 5,
+          pricePrecision: 2,
+          quantityPrecision: 2,
+        },
+      ],
+    ]);
+
+    const fakeBinance = {
+      async getDemoExchangeInfo() {
+        return filters;
+      },
+      async getKlines(_symbol: string, interval = '15m') {
+        if (interval === '1h') return buildUptrendSeed(25);
+        return [...seed, prevRed, formingCandle];
+      },
+    } as unknown as BinanceFuturesClient;
+
+    let watched: string[] = [];
+    const fakeStream = {
+      updateSymbols(symbols: string[]) {
+        watched = symbols;
+      },
+      stop() {},
+      getStatus() {
+        return { connected: true, watchedCount: watched.length, watchedSymbols: watched, lastEventAt: null };
+      },
+    } as unknown as KlineStreamManager;
+
+    const expiredSymbols: string[] = [];
+    const emitted: SignalRecord[] = [];
+    const scanner = new MarketScanner(
+      fakeBinance,
+      db,
+      {
+        onSignal: async (sig) => {
+          emitted.push(sig);
+        },
+        onManualWatchExpired: async (item) => {
+          expiredSymbols.push(item.symbol);
+        },
+      },
+      { streamManager: fakeStream },
+    );
+
+    const now = Date.now();
+    await scanner.addManualWatch('sol', 'LONG', 3_600_000, now);
+    await scanner.addManualWatch('ETHUSDT', 'SHORT', 3_600_000, now);
+    expect([...watched].sort()).toEqual(['ETHUSDT', 'SOLUSDT']);
+
+    // Signal triggers on SOLUSDT -> auto-removes SOLUSDT from manual watch & stream
+    const closedStreamCandle: Candle = {
+      openTime: 34 * 900_000,
+      open: prevRed.close - 0.05,
+      high: prevRed.open + 0.65,
+      low: prevRed.close - 0.1,
+      close: prevRed.open + 0.6,
+      volume: 2200,
+      closeTime: 35 * 900_000 - 1,
+      quoteVolume: 220_000,
+    };
+    const sig = await scanner.handleClosedCandle('SOLUSDT', closedStreamCandle);
+    expect(sig).not.toBeNull();
+    expect(emitted).toHaveLength(1);
+    expect(db.getActiveManualWatches(now + 1000).map((m) => m.symbol)).toEqual(['ETHUSDT']);
+    expect(watched).toEqual(['ETHUSDT']);
+
+    // After 1 hour, ETHUSDT expires without trade and notifies
+    await scanner.pruneExpiredManualWatches(now + 3_600_001);
+    expect(expiredSymbols).toEqual(['ETHUSDT']);
+    expect(watched).toEqual([]);
+    db.close();
+  });
+});

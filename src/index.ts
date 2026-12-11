@@ -40,6 +40,7 @@ async function main(): Promise<void> {
       onBreakEvenMoved: tg.notifyBreakEvenMoved,
       onPartialTpTaken: tg.notifyPartialTpTaken,
       onTrailingSlMoved: tg.notifyTrailingSlMoved,
+      onManualWatchExpired: tg.notifyManualWatchExpired,
     },
     {
       wsBaseUrl: config.binanceWsUrl,

@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import type {
   BotSettings,
   DetectedSignal,
+  ManualWatchItem,
   NewTradeInput,
   PatternType,
   Side,
@@ -141,6 +142,13 @@ export class AppDatabase {
       CREATE INDEX IF NOT EXISTS idx_watchlist_scanned_at ON watchlist_snapshots(scanned_at DESC);
       CREATE INDEX IF NOT EXISTS idx_signals_created_at ON signals(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);
+
+      CREATE TABLE IF NOT EXISTS manual_watches (
+        symbol TEXT PRIMARY KEY,
+        side TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
     `);
 
     const cols = this.db.prepare('PRAGMA table_info(trades)').all() as Array<{ name: string }>;
@@ -491,6 +499,79 @@ export class AppDatabase {
       )
       .get(symbol) as RawTradeRow | null;
     return row ? mapTradeRow(row) : null;
+  }
+
+  upsertManualWatch(
+    symbol: string,
+    side: Side,
+    durationMs = 3_600_000,
+    now = Date.now(),
+  ): ManualWatchItem {
+    const expiresAt = now + durationMs;
+    this.db
+      .prepare(
+        `INSERT INTO manual_watches (symbol, side, created_at, expires_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(symbol) DO UPDATE SET
+           side = excluded.side,
+           created_at = excluded.created_at,
+           expires_at = excluded.expires_at`,
+      )
+      .run(symbol, side, now, expiresAt);
+    return { symbol, side, createdAt: now, expiresAt };
+  }
+
+  getActiveManualWatches(now = Date.now()): ManualWatchItem[] {
+    const rows = this.db
+      .prepare(
+        `SELECT symbol, side, created_at, expires_at
+         FROM manual_watches
+         WHERE expires_at > ?
+         ORDER BY created_at DESC`,
+      )
+      .all(now) as Array<{
+      symbol: string;
+      side: string;
+      created_at: number;
+      expires_at: number;
+    }>;
+
+    return rows.map((r) => ({
+      symbol: r.symbol,
+      side: r.side as Side,
+      createdAt: r.created_at,
+      expiresAt: r.expires_at,
+    }));
+  }
+
+  removeManualWatch(symbol: string): void {
+    this.db.prepare('DELETE FROM manual_watches WHERE symbol = ?').run(symbol);
+  }
+
+  pruneExpiredManualWatches(now = Date.now()): ManualWatchItem[] {
+    const expired = this.db
+      .prepare(
+        `SELECT symbol, side, created_at, expires_at
+         FROM manual_watches
+         WHERE expires_at <= ?`,
+      )
+      .all(now) as Array<{
+      symbol: string;
+      side: string;
+      created_at: number;
+      expires_at: number;
+    }>;
+
+    if (expired.length > 0) {
+      this.db.prepare('DELETE FROM manual_watches WHERE expires_at <= ?').run(now);
+    }
+
+    return expired.map((r) => ({
+      symbol: r.symbol,
+      side: r.side as Side,
+      createdAt: r.created_at,
+      expiresAt: r.expires_at,
+    }));
   }
 }
 

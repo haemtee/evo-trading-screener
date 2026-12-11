@@ -50,6 +50,13 @@ export interface WatchlistItem {
   scannedAt: number;
 }
 
+export interface ManualWatchItem {
+  symbol: string;
+  side: Side;
+  createdAt: number;
+  expiresAt: number;
+}
+
 export interface DetectedSignal {
   symbol: string;
   side: Side;

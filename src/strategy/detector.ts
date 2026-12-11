@@ -65,12 +65,15 @@ export function isHtfTrendAligned(
 /**
  * Checks macro BTC 1h trend regime using EMA(21) and EMA(50).
  * Fail-closed when insufficient BTC candles are provided.
+ * When `allowNeutral` is true, sideways/transitional BTC states are allowed and only
+ * clearly opposing BTC trends block the trade.
  */
 export function isBtcRegimeAligned(
   btc1hCandles: Candle[],
   side: Side,
   fastPeriod = 21,
   slowPeriod = 50,
+  allowNeutral = false,
 ): boolean {
   if (btc1hCandles.length < fastPeriod + 1) return false;
   const closes = btc1hCandles.map((c) => c.close);
@@ -85,14 +88,22 @@ export function isBtcRegimeAligned(
     lastSlow = emaSlow[emaSlow.length - 1]!;
   }
 
+  const hasSlow = Number.isFinite(lastSlow);
+
+  if (allowNeutral) {
+    const isClearlyBearish = lastClose < lastFast && (!hasSlow || lastFast < lastSlow * 0.998);
+    const isClearlyBullish = lastClose > lastFast && (!hasSlow || lastFast > lastSlow * 1.002);
+    return side === 'LONG' ? !isClearlyBearish : !isClearlyBullish;
+  }
+
   if (side === 'LONG') {
     if (lastClose <= lastFast) return false;
-    if (Number.isFinite(lastSlow) && lastFast < lastSlow * 0.998) return false;
+    if (hasSlow && lastFast < lastSlow * 0.998) return false;
     return true;
   }
 
   if (lastClose >= lastFast) return false;
-  if (Number.isFinite(lastSlow) && lastFast > lastSlow * 1.002) return false;
+  if (hasSlow && lastFast > lastSlow * 1.002) return false;
   return true;
 }
 

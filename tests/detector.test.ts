@@ -254,6 +254,28 @@ describe('detectMomentumSignal', () => {
     expect(isBtcRegimeAligned(upBtc, 'SHORT')).toBe(false);
     expect(isBtcRegimeAligned(downBtc, 'SHORT')).toBe(true);
     expect(isBtcRegimeAligned(downBtc, 'LONG')).toBe(false);
+
+    // Sideways/neutral BTC (pullback below EMA21 while EMA21 > EMA50) allows entry only when allowNeutral = true
+    const upBase = buildUptrendBase(54);
+    const prevLast = upBase[upBase.length - 1]!;
+    const sidewaysBtc = [
+      ...upBase,
+      {
+        openTime: 54 * 900_000,
+        open: prevLast.close,
+        high: prevLast.close + 0.1,
+        low: prevLast.close - 2.5,
+        close: prevLast.close - 2.0,
+        volume: 1000,
+        closeTime: 55 * 900_000 - 1,
+        quoteVolume: 100_000,
+      },
+    ];
+    expect(isBtcRegimeAligned(sidewaysBtc, 'LONG', 21, 50, false)).toBe(false);
+    expect(isBtcRegimeAligned(sidewaysBtc, 'LONG', 21, 50, true)).toBe(true);
+    // Still blocks LONG when BTC is clearly bearish even with allowNeutral = true
+    expect(isBtcRegimeAligned(downBtc, 'LONG', 21, 50, true)).toBe(false);
+    expect(isBtcRegimeAligned(upBtc, 'SHORT', 21, 50, true)).toBe(false);
   });
 
   test('rejects excessive SL (> maxSlPct) and clamps SHORT takeProfit to positive price', () => {

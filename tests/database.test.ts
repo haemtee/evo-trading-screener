@@ -89,4 +89,20 @@ describe('AppDatabase', () => {
     expect(db.getLastClosedLossForSymbol('SOLUSDT')?.id).toBe(lossTrade.id);
     db.close();
   });
+
+  test('tracks manual_watches upsert, active lookup, and expiration pruning', () => {
+    const db = new AppDatabase(':memory:');
+    const now = 1_700_000_000_000;
+    db.upsertManualWatch('SOLUSDT', 'LONG', 3_600_000, now);
+    db.upsertManualWatch('ETHUSDT', 'SHORT', 1_800_000, now);
+
+    expect(db.getActiveManualWatches(now + 1000)).toHaveLength(2);
+    const expired = db.pruneExpiredManualWatches(now + 2_000_000);
+    expect(expired.map((e) => e.symbol)).toEqual(['ETHUSDT']);
+    expect(db.getActiveManualWatches(now + 2_000_000).map((m) => m.symbol)).toEqual(['SOLUSDT']);
+
+    db.removeManualWatch('SOLUSDT');
+    expect(db.getActiveManualWatches(now + 2_000_000)).toHaveLength(0);
+    db.close();
+  });
 });
